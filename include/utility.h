@@ -15,7 +15,7 @@
 #include <visualization_msgs/Marker.h>
 #include <visualization_msgs/MarkerArray.h>
 
-#include <opencv/cv.h>
+// #include <opencv/cv.h>
 
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -30,6 +30,7 @@
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/filters/crop_box.h> 
 #include <pcl_conversions/pcl_conversions.h>
+#include <opencv2/opencv.hpp>
 
 #include <tf/LinearMath/Quaternion.h>
 #include <tf/transform_listener.h>
@@ -73,6 +74,8 @@ public:
     string imuTopic;
     string odomTopic;
     string gpsTopic;
+    string radarTopic;
+    string wheelOdomTopic;
 
     //Frames
     string lidarFrame;
@@ -112,6 +115,22 @@ public:
     Eigen::Matrix3d extRPY;
     Eigen::Vector3d extTrans;
     Eigen::Quaterniond extQRPY;
+
+    // Radar, wheel, and nonholonomic velocity factors
+    bool useRadarFactor;
+    bool useWheelFactor;
+    bool useNonholonomicFactor;
+    double radarTimeSyncTolerance;
+    double wheelTimeSyncTolerance;
+    double radarSigmaMin;
+    double radarSigmaMax;
+    double wheelSigmaMin;
+    double wheelSigmaMax;
+    double nonholonomicSigma;
+    double radarMaxVelocityAbs;
+    double wheelMaxVelocityAbs;
+    vector<double> radarExtrinsicRotV;
+    Eigen::Matrix3d radarExtrinsicRot;
 
     // LOAM
     float edgeThreshold;
@@ -159,6 +178,8 @@ public:
         nh.param<std::string>("lio_sam/imuTopic", imuTopic, "imu_correct");
         nh.param<std::string>("lio_sam/odomTopic", odomTopic, "odometry/imu");
         nh.param<std::string>("lio_sam/gpsTopic", gpsTopic, "odometry/gps");
+        nh.param<std::string>("lio_sam/radarTopic", radarTopic, "radar/twist");
+        nh.param<std::string>("lio_sam/wheelOdomTopic", wheelOdomTopic, "wheel/odometry");
 
         nh.param<std::string>("lio_sam/lidarFrame", lidarFrame, "base_link");
         nh.param<std::string>("lio_sam/baselinkFrame", baselinkFrame, "base_link");
@@ -213,6 +234,22 @@ public:
         extRPY = Eigen::Map<const Eigen::Matrix<double, -1, -1, Eigen::RowMajor>>(extRPYV.data(), 3, 3);
         extTrans = Eigen::Map<const Eigen::Matrix<double, -1, -1, Eigen::RowMajor>>(extTransV.data(), 3, 1);
         extQRPY = Eigen::Quaterniond(extRPY).inverse();
+
+        nh.param<bool>("lio_sam/useRadarFactor", useRadarFactor, false);
+        nh.param<bool>("lio_sam/useWheelFactor", useWheelFactor, false);
+        nh.param<bool>("lio_sam/useNonholonomicFactor", useNonholonomicFactor, false);
+        nh.param<double>("lio_sam/radarTimeSyncTolerance", radarTimeSyncTolerance, 0.05);
+        nh.param<double>("lio_sam/wheelTimeSyncTolerance", wheelTimeSyncTolerance, 0.05);
+        nh.param<double>("lio_sam/radarSigmaMin", radarSigmaMin, 0.05);
+        nh.param<double>("lio_sam/radarSigmaMax", radarSigmaMax, 2.0);
+        nh.param<double>("lio_sam/wheelSigmaMin", wheelSigmaMin, 0.05);
+        nh.param<double>("lio_sam/wheelSigmaMax", wheelSigmaMax, 2.0);
+        nh.param<double>("lio_sam/nonholonomicSigma", nonholonomicSigma, 0.2);
+        nh.param<double>("lio_sam/radarMaxVelocityAbs", radarMaxVelocityAbs, 80.0);
+        nh.param<double>("lio_sam/wheelMaxVelocityAbs", wheelMaxVelocityAbs, 80.0);
+        nh.param<vector<double>>("lio_sam/radarExtrinsicRot", radarExtrinsicRotV,
+                                 vector<double>{1, 0, 0, 0, 1, 0, 0, 0, 1});
+        radarExtrinsicRot = Eigen::Map<const Eigen::Matrix<double, -1, -1, Eigen::RowMajor>>(radarExtrinsicRotV.data(), 3, 3);
 
         nh.param<float>("lio_sam/edgeThreshold", edgeThreshold, 0.1);
         nh.param<float>("lio_sam/surfThreshold", surfThreshold, 0.1);

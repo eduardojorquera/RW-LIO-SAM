@@ -1,5 +1,7 @@
 #include "utility.h"
+#include "radar_wheel_velocity_factors.h"
 
+#include <geometry_msgs/TwistWithCovarianceStamped.h>
 #include <gtsam/geometry/Rot3.h>
 #include <gtsam/geometry/Pose3.h>
 #include <gtsam/slam/PriorFactor.h>
@@ -161,6 +163,8 @@ public:
 
     ros::Subscriber subImu;
     ros::Subscriber subOdometry;
+    ros::Subscriber subRadar;
+    ros::Subscriber subWheelOdom;
     ros::Publisher pubImuOdometry;
 
     bool systemInitialized = false;
@@ -178,6 +182,8 @@ public:
 
     std::deque<sensor_msgs::Imu> imuQueOpt;
     std::deque<sensor_msgs::Imu> imuQueImu;
+    std::deque<geometry_msgs::TwistWithCovarianceStamped> radarQue;
+    std::deque<nav_msgs::Odometry> wheelOdomQue;
 
     gtsam::Pose3 prevPose_;
     gtsam::Vector3 prevVel_;
@@ -198,6 +204,8 @@ public:
     const double delta_t = 0;
 
     int key = 1;
+    const size_t velocityBufferSize = 2000;
+    gtsam::Rot3 body_R_radar;
     
     // T_bl: tramsform points from lidar frame to imu frame 
     gtsam::Pose3 imu2Lidar = gtsam::Pose3(gtsam::Rot3(1, 0, 0, 0), gtsam::Point3(-extTrans.x(), -extTrans.y(), -extTrans.z()));
@@ -208,8 +216,13 @@ public:
     {
         subImu      = nh.subscribe<sensor_msgs::Imu>  (imuTopic,                   2000, &IMUPreintegration::imuHandler,      this, ros::TransportHints().tcpNoDelay());
         subOdometry = nh.subscribe<nav_msgs::Odometry>("lio_sam/mapping/odometry_incremental", 5,    &IMUPreintegration::odometryHandler, this, ros::TransportHints().tcpNoDelay());
+        if (useRadarFactor)
+            subRadar = nh.subscribe<geometry_msgs::TwistWithCovarianceStamped>(radarTopic, 2000, &IMUPreintegration::radarHandler, this, ros::TransportHints().tcpNoDelay());
+        if (useWheelFactor)
+            subWheelOdom = nh.subscribe<nav_msgs::Odometry>(wheelOdomTopic, 2000, &IMUPreintegration::wheelOdomHandler, this, ros::TransportHints().tcpNoDelay());
 
         pubImuOdometry = nh.advertise<nav_msgs::Odometry> (odomTopic+"_incremental", 2000);
+        body_R_radar = gtsam::Rot3(radarExtrinsicRot);
 
         boost::shared_ptr<gtsam::PreintegrationParams> p = gtsam::PreintegrationParams::MakeSharedU(imuGravity);
         p->accelerometerCovariance  = gtsam::Matrix33::Identity(3,3) * pow(imuAccNoise, 2); // acc white noise in continuous
@@ -247,6 +260,143 @@ public:
         lastImuT_imu = -1;
         doneFirstOpt = false;
         systemInitialized = false;
+    }
+
+    double clampSigma(double sigma, double sigmaMin, double sigmaMax) const
+    {
+        return std::max(sigmaMin, std::min(sigma, sigmaMax));
+    }
+
+    bool validForwardVelocity(double velocity, double covariance, double maxVelocityAbs, double& sigma, double sigmaMin, double sigmaMax) const
+    {
+        if (!std::isfinite(velocity) || !std::isfinite(covariance))
+            return false;
+        if (covariance <= 0.0 || std::fabs(velocity) > maxVelocityAbs)
+            return false;
+
+        sigma = clampSigma(std::sqrt(covariance), sigmaMin, sigmaMax);
+        return std::isfinite(sigma) && sigma > 0.0;
+    }
+
+    void pruneVelocityBuffers(double currentCorrectionTime)
+    {
+        const double radarHistory = std::max(1.0, radarTimeSyncTolerance * 10.0);
+        while (!radarQue.empty() && ROS_TIME(&radarQue.front()) < currentCorrectionTime - radarHistory)
+            radarQue.pop_front();
+
+        const double wheelHistory = std::max(1.0, wheelTimeSyncTolerance * 10.0);
+        while (!wheelOdomQue.empty() && ROS_TIME(&wheelOdomQue.front()) < currentCorrectionTime - wheelHistory)
+            wheelOdomQue.pop_front();
+    }
+
+    bool getClosestRadar(double currentCorrectionTime, geometry_msgs::TwistWithCovarianceStamped& radarMsg) const
+    {
+        if (radarQue.empty())
+            return false;
+
+        double bestDiff = std::numeric_limits<double>::max();
+        int bestIndex = -1;
+        for (int i = 0; i < (int)radarQue.size(); ++i)
+        {
+            double diff = std::fabs(ROS_TIME(&radarQue[i]) - currentCorrectionTime);
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                bestIndex = i;
+            }
+        }
+
+        if (bestIndex < 0 || bestDiff > radarTimeSyncTolerance)
+            return false;
+
+        radarMsg = radarQue[bestIndex];
+        return true;
+    }
+
+    bool getClosestWheelOdom(double currentCorrectionTime, nav_msgs::Odometry& wheelMsg) const
+    {
+        if (wheelOdomQue.empty())
+            return false;
+
+        double bestDiff = std::numeric_limits<double>::max();
+        int bestIndex = -1;
+        for (int i = 0; i < (int)wheelOdomQue.size(); ++i)
+        {
+            double diff = std::fabs(ROS_TIME(&wheelOdomQue[i]) - currentCorrectionTime);
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                bestIndex = i;
+            }
+        }
+
+        if (bestIndex < 0 || bestDiff > wheelTimeSyncTolerance)
+            return false;
+
+        wheelMsg = wheelOdomQue[bestIndex];
+        return true;
+    }
+
+    void addOptionalVelocityFactors(double currentCorrectionTime)
+    {
+        pruneVelocityBuffers(currentCorrectionTime);
+
+        if (useRadarFactor)
+        {
+            geometry_msgs::TwistWithCovarianceStamped radarMsg;
+            double sigma = 0.0;
+            if (getClosestRadar(currentCorrectionTime, radarMsg) &&
+                validForwardVelocity(radarMsg.twist.twist.linear.x,
+                                     radarMsg.twist.covariance[0],
+                                     radarMaxVelocityAbs,
+                                     sigma,
+                                     radarSigmaMin,
+                                     radarSigmaMax))
+            {
+                auto baseNoise = gtsam::noiseModel::Isotropic::Sigma(1, sigma);
+                auto robustNoise = gtsam::noiseModel::Robust::Create(
+                    gtsam::noiseModel::mEstimator::Huber::Create(1.345), baseNoise);
+                graphFactors.add(boost::make_shared<lio_sam::RadarVelocityFactor>(
+                    X(key), V(key), radarMsg.twist.twist.linear.x, body_R_radar, robustNoise));
+                ROS_DEBUG_THROTTLE(5.0, "Added radar velocity factor: v=%.3f sigma=%.3f", radarMsg.twist.twist.linear.x, sigma);
+            }
+            else
+            {
+                ROS_DEBUG_THROTTLE(5.0, "Rejected radar velocity factor.");
+            }
+        }
+
+        if (useWheelFactor)
+        {
+            nav_msgs::Odometry wheelMsg;
+            double sigma = 0.0;
+            if (getClosestWheelOdom(currentCorrectionTime, wheelMsg) &&
+                validForwardVelocity(wheelMsg.twist.twist.linear.x,
+                                     wheelMsg.twist.covariance[0],
+                                     wheelMaxVelocityAbs,
+                                     sigma,
+                                     wheelSigmaMin,
+                                     wheelSigmaMax))
+            {
+                auto baseNoise = gtsam::noiseModel::Isotropic::Sigma(1, sigma);
+                auto robustNoise = gtsam::noiseModel::Robust::Create(
+                    gtsam::noiseModel::mEstimator::Cauchy::Create(2.3849), baseNoise);
+                graphFactors.add(boost::make_shared<lio_sam::WheelVelocityFactor>(
+                    X(key), V(key), wheelMsg.twist.twist.linear.x, robustNoise));
+                ROS_DEBUG_THROTTLE(5.0, "Added wheel velocity factor: v=%.3f sigma=%.3f", wheelMsg.twist.twist.linear.x, sigma);
+            }
+            else
+            {
+                ROS_DEBUG_THROTTLE(5.0, "Rejected wheel velocity factor.");
+            }
+        }
+
+        if (useNonholonomicFactor && nonholonomicSigma > 0.0 && std::isfinite(nonholonomicSigma))
+        {
+            auto noise = gtsam::noiseModel::Isotropic::Sigma(2, nonholonomicSigma);
+            graphFactors.add(boost::make_shared<lio_sam::NonholonomicVelocityFactor>(X(key), V(key), noise));
+            ROS_DEBUG_THROTTLE(5.0, "Added nonholonomic velocity factor: sigma=%.3f", nonholonomicSigma);
+        }
     }
 
     void odometryHandler(const nav_msgs::Odometry::ConstPtr& odomMsg)
@@ -377,6 +527,7 @@ public:
         gtsam::Pose3 curPose = lidarPose.compose(lidar2Imu);
         gtsam::PriorFactor<gtsam::Pose3> pose_factor(X(key), curPose, degenerate ? correctionNoise2 : correctionNoise);
         graphFactors.add(pose_factor);
+        addOptionalVelocityFactors(currentCorrectionTime);
         // insert predicted values
         gtsam::NavState propState_ = imuIntegratorOpt_->predict(prevState_, prevBias_);
         graphValues.insert(X(key), propState_.pose());
@@ -503,6 +654,24 @@ public:
         odometry.twist.twist.angular.y = thisImu.angular_velocity.y + prevBiasOdom.gyroscope().y();
         odometry.twist.twist.angular.z = thisImu.angular_velocity.z + prevBiasOdom.gyroscope().z();
         pubImuOdometry.publish(odometry);
+    }
+
+    void radarHandler(const geometry_msgs::TwistWithCovarianceStamped::ConstPtr& radarMsg)
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+
+        radarQue.push_back(*radarMsg);
+        while (radarQue.size() > velocityBufferSize)
+            radarQue.pop_front();
+    }
+
+    void wheelOdomHandler(const nav_msgs::Odometry::ConstPtr& wheelMsg)
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+
+        wheelOdomQue.push_back(*wheelMsg);
+        while (wheelOdomQue.size() > velocityBufferSize)
+            wheelOdomQue.pop_front();
     }
 };
 
