@@ -5,7 +5,7 @@ lio_sam:
   imuTopic: "/GX5/imu/data"                         # IMU data
   odomTopic: "odometry/imu"                   # IMU pre-preintegration odometry, same frequency as IMU
   gpsTopic: "odometry/gpsz"                   # GPS odometry topic from navsat, see module_navsat.launch file
-  radarTopic: "radar/twist"                   # geometry_msgs/TwistWithCovarianceStamped radar velocity
+  radarTopic: "/radar_ego/radar_velocity"                   # geometry_msgs/TwistWithCovarianceStamped radar velocity
   wheelOdomTopic: "/husky_velocity_controller/odom"            # nav_msgs/Odometry wheel velocity
 
   # Frames
@@ -56,15 +56,15 @@ lio_sam:
                   0, 0, 1]
 
   # Optional velocity factors in IMU preintegration
-  useRadarFactor: false
-  useWheelFactor: true
+  useRadarFactor: true
+  useWheelFactor: false
   useNonholonomicFactor: true
-  radarTimeSyncTolerance: 0.05
+  radarTimeSyncTolerance: 0.15
   wheelTimeSyncTolerance: 0.15
-  radarSigmaMin: 0.04
-  radarSigmaMax: 2.0
+  radarSigmaMin: 0.000000001
+  radarSigmaMax: 0.1
   wheelSigmaMin: 0.01
-  wheelSigmaMax: 0.1
+  wheelSigmaMax: 0.5
   nonholonomicSigma: 0.1
   radarMaxVelocityAbs: 80.0
   wheelMaxVelocityAbs: 80.0
@@ -86,6 +86,12 @@ lio_sam:
   # robot motion constraint (in case you are using a 2D robot)
   z_tollerance: 0.2                             # meters
   rotation_tollerance: 0.1                      # radians
+
+  # Tunnel degeneracy handling
+  useTunnelDegeneracyProjection: true           # suppress weak scan-to-map corrections along the tunnel/forward axis
+  tunnelProjectionScale: 1.0                    # 0: disabled, 1: remove all lidar correction along tunnel axis
+  tunnelForwardDegeneracyRatio: 0.2             # forward-axis strength below this ratio of max translation strength is degenerate
+  tunnelMinForwardStrength: 100.0               # absolute minimum forward-axis Hessian strength
 
   # CPU Params
   numberOfCores: 4                              # number of cores for mapping optimization

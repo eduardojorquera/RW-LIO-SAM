@@ -1,0 +1,14 @@
+<launch>
+    <arg name="output_directory" default="$(env HOME)/.ros/lio_sam_odometry"/>
+    <arg name="run_name" default=""/>
+    <arg name="flush_every" default="1"/>
+
+    <node pkg="lio_sam"
+          type="odometry_csv_recorder.py"
+          name="odometry_csv_recorder"
+          output="screen">
+        <param name="output_directory" value="$(arg output_directory)"/>
+        <param name="run_name" value="$(arg run_name)"/>
+        <param name="flush_every" value="$(arg flush_every)"/>
+    </node>
+</launch>

@@ -222,6 +222,38 @@ rosbag play your-bag.bag -r 3
         $ rosservice call /lio_sam/save_map 0.2 "/Downloads/LOAM/"
       ```
 
+## Odometry CSV recording
+
+The optional recorder writes each LIO-SAM odometry stream to a separate CSV and
+saves the ROS parameters used by the run in `parameters.yaml`. Start it together
+with the main launch file using:
+
+```bash
+roslaunch lio_sam run.launch \
+  record_odometry:=true \
+  experiment_name:=experiment_01 \
+  odometry_output_directory:=$HOME/lio_sam_results
+```
+
+Each run gets its own directory. If a name already exists, a numeric suffix is
+added instead of overwriting it. The directory contains:
+
+- `mapping_odometry.csv`: `/lio_sam/mapping/odometry`
+- `mapping_odometry_incremental.csv`: `/lio_sam/mapping/odometry_incremental`
+- `imu_odometry.csv`: `/odometry/imu`
+- `imu_odometry_incremental.csv`: `/odometry/imu_incremental`
+- `parameters.yaml`: snapshots of `/lio_sam`, `/navsat`, `/ekf_gps`, and
+  `/use_sim_time`
+- `metadata.yaml`: topics, start/end times, host, and final message counts
+
+The recorder can also be launched independently:
+
+```bash
+roslaunch lio_sam record_odometry.launch \
+  output_directory:=$HOME/lio_sam_results \
+  run_name:=experiment_01
+```
+
 ## Issues
 
   - **Zigzag or jerking behavior**: if your lidar and IMU data formats are consistent with the requirement of LIO-SAM, this problem is likely caused by un-synced timestamp of lidar and IMU data.

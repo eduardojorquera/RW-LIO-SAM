@@ -132,6 +132,12 @@ public:
     vector<double> radarExtrinsicRotV;
     Eigen::Matrix3d radarExtrinsicRot;
 
+    // Tunnel degeneracy handling
+    bool useTunnelDegeneracyProjection;
+    double tunnelProjectionScale;
+    double tunnelForwardDegeneracyRatio;
+    double tunnelMinForwardStrength;
+
     // LOAM
     float edgeThreshold;
     float surfThreshold;
@@ -250,6 +256,11 @@ public:
         nh.param<vector<double>>("lio_sam/radarExtrinsicRot", radarExtrinsicRotV,
                                  vector<double>{1, 0, 0, 0, 1, 0, 0, 0, 1});
         radarExtrinsicRot = Eigen::Map<const Eigen::Matrix<double, -1, -1, Eigen::RowMajor>>(radarExtrinsicRotV.data(), 3, 3);
+
+        nh.param<bool>("lio_sam/useTunnelDegeneracyProjection", useTunnelDegeneracyProjection, false);
+        nh.param<double>("lio_sam/tunnelProjectionScale", tunnelProjectionScale, 0.8);
+        nh.param<double>("lio_sam/tunnelForwardDegeneracyRatio", tunnelForwardDegeneracyRatio, 0.2);
+        nh.param<double>("lio_sam/tunnelMinForwardStrength", tunnelMinForwardStrength, 100.0);
 
         nh.param<float>("lio_sam/edgeThreshold", edgeThreshold, 0.1);
         nh.param<float>("lio_sam/surfThreshold", surfThreshold, 0.1);

@@ -16,6 +16,7 @@
   <run_depend>roscpp</run_depend>
   <build_depend>rospy</build_depend>
   <run_depend>rospy</run_depend>
+  <run_depend>python3-yaml</run_depend>
 
   <build_depend>tf</build_depend>
   <run_depend>tf</run_depend>

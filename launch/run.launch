@@ -1,9 +1,41 @@
 <launch>
 
     <arg name="project" default="lio_sam"/>
+    <arg name="play_bag" default="false"/>
+    <!-- FCFM -->
+    <!-- <arg name="bag_file" default="/home/edu/husky_ws/prueba_estacion_total_10_feb_26/_0.bag /home/edu/husky_ws/prueba_estacion_total_10_feb_26/_1.bag"/> -->
+    
+    <!-- PORTILLO: -->
+    <arg name="bag_file" default="/home/edu/husky_ws/bags_terreno_exp_1_al_4/merged_bags/EXP_7_joined.bag"/>
+    <!-- <arg name="bag_file" default="/home/edu/husky_ws/bags_terreno_exp_1_al_4/merged_bags/EXP_8_joined.bag"/> -->
+    <!-- <arg name="bag_file" default="/home/edu/husky_ws/bags_terreno_exp_1_al_4/merged_bags/EXP_9_2_joined.bag"/> -->
+
+    <arg name="bag_rate" default="1.5"/>
+    <arg name="bag_start_paused" default="true"/>
+    <arg name="record_odometry" default="false"/>
+    <arg name="odometry_output_directory" default="$(env HOME)/.ros/lio_sam_odometry"/>
+    <arg name="experiment_name" default=""/>
     
     <!-- Parameters -->
     <rosparam file="$(find lio_sam)/config/params.yaml" command="load" />
+
+    <!--- Rosbag Playback -->
+    <include file="$(find lio_sam)/launch/include/module_rosbag_play.launch">
+        <arg name="play_bag" value="$(arg play_bag)"/>
+        <arg name="bag_file" value="$(arg bag_file)"/>
+        <arg name="bag_rate" value="$(arg bag_rate)"/>
+        <arg name="bag_start_paused" value="$(arg bag_start_paused)"/>
+    </include>
+
+    <!--  Radar ego motion -->
+    <include file="$(find radar_ego_motion)/launch/radar_ego_velocity.launch" />
+
+    <!-- Lidar cleanup -->
+    <include file="$(find rear_sector_cloud_filter)/launch/rear_sector_filter.launch">
+      <arg name="input_topic" value="/velodyne_points_raw"/>
+      <arg name="output_topic" value="/velodyne_points"/>
+      <arg name="remove_angle_deg" value="100.0"/>
+    </include>
 
     <!--- LOAM -->
     <include file="$(find lio_sam)/launch/include/module_loam.launch" />
@@ -13,6 +45,12 @@
 
     <!--- Run Navsat -->
     <include file="$(find lio_sam)/launch/include/module_navsat.launch" />
+
+    <!-- Optional CSV recording of all LIO-SAM odometry outputs -->
+    <include if="$(arg record_odometry)" file="$(find lio_sam)/launch/record_odometry.launch">
+        <arg name="output_directory" value="$(arg odometry_output_directory)"/>
+        <arg name="run_name" value="$(arg experiment_name)"/>
+    </include>
 
     <!--- Run Rviz-->
     <include file="$(find lio_sam)/launch/include/module_rviz.launch" />

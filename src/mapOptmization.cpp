@@ -253,12 +253,23 @@ public:
             timeLastProcessing = timeLaserInfoCur;
 
             updateInitialGuess();
+            Eigen::Affine3f preScanOptimization = trans2Affine3f(transformTobeMapped);
 
             extractSurroundingKeyFrames();
 
             downsampleCurrentScan();
 
             scan2MapOptimization();
+            Eigen::Affine3f postScanOptimization = trans2Affine3f(transformTobeMapped);
+            Eigen::Affine3f scanOptimizationDelta = preScanOptimization.inverse() * postScanOptimization;
+            float scanDeltaX, scanDeltaY, scanDeltaZ, scanDeltaRoll, scanDeltaPitch, scanDeltaYaw;
+            pcl::getTranslationAndEulerAngles(scanOptimizationDelta,
+                                              scanDeltaX, scanDeltaY, scanDeltaZ,
+                                              scanDeltaRoll, scanDeltaPitch, scanDeltaYaw);
+            ROS_DEBUG_THROTTLE(1.0,
+                               "Scan-to-map correction delta body-frame: x=%.3f y=%.3f z=%.3f roll=%.3f pitch=%.3f yaw=%.3f",
+                               scanDeltaX, scanDeltaY, scanDeltaZ,
+                               scanDeltaRoll, scanDeltaPitch, scanDeltaYaw);
 
             saveKeyFramesAndFactor();
 
@@ -1247,6 +1258,12 @@ public:
                     break;
                 }
             }
+
+            // ROS_DEBUG_THROTTLE(1.0,
+            //                    "Scan-to-map degeneracy: %s, eigenvalues=[%.2f, %.2f, %.2f, %.2f, %.2f, %.2f], threshold=100.00",
+            //                    isDegenerate ? "true" : "false",
+            //                    matE.at<float>(0, 0), matE.at<float>(0, 1), matE.at<float>(0, 2),
+            //                    matE.at<float>(0, 3), matE.at<float>(0, 4), matE.at<float>(0, 5));
             matP = matV.inv() * matV2;
         }
 
@@ -1255,6 +1272,57 @@ public:
             cv::Mat matX2(6, 1, CV_32F, cv::Scalar::all(0));
             matX.copyTo(matX2);
             matX = matP * matX2;
+        }
+
+        if (useTunnelDegeneracyProjection)
+        {
+            Eigen::Matrix3f rotation = trans2Affine3f(transformTobeMapped).rotation();
+            Eigen::Vector3f tunnelAxis = rotation.col(0);
+            tunnelAxis.normalize();
+
+            cv::Mat axisCv(3, 1, CV_32F);
+            axisCv.at<float>(0, 0) = tunnelAxis.x();
+            axisCv.at<float>(1, 0) = tunnelAxis.y();
+            axisCv.at<float>(2, 0) = tunnelAxis.z();
+
+            cv::Mat translationHessian = matAtA(cv::Rect(3, 3, 3, 3));
+            cv::Mat forwardStrengthMat = axisCv.t() * translationHessian * axisCv;
+            float forwardStrength = forwardStrengthMat.at<float>(0, 0);
+
+            cv::Mat translationEigenvalues;
+            cv::eigen(translationHessian, translationEigenvalues);
+            float maxTranslationStrength = std::max(translationEigenvalues.at<float>(0, 0), 1e-6f);
+
+            bool tunnelAxisDegenerate =
+                isDegenerate &&
+                (forwardStrength < tunnelMinForwardStrength ||
+                 forwardStrength < tunnelForwardDegeneracyRatio * maxTranslationStrength);
+
+            if (tunnelAxisDegenerate)
+            {
+                float alpha = std::max(0.0, std::min(tunnelProjectionScale, 1.0));
+                cv::Mat tunnelDirection = cv::Mat(6, 1, CV_32F, cv::Scalar::all(0));
+                tunnelDirection.at<float>(3, 0) = tunnelAxis.x();
+                tunnelDirection.at<float>(4, 0) = tunnelAxis.y();
+                tunnelDirection.at<float>(5, 0) = tunnelAxis.z();
+
+                float correctionBefore =
+                    tunnelAxis.x() * matX.at<float>(3, 0) +
+                    tunnelAxis.y() * matX.at<float>(4, 0) +
+                    tunnelAxis.z() * matX.at<float>(5, 0);
+
+                cv::Mat tunnelProjection = cv::Mat::eye(6, 6, CV_32F) - alpha * tunnelDirection * tunnelDirection.t();
+                matX = tunnelProjection * matX;
+
+                float correctionAfter =
+                    tunnelAxis.x() * matX.at<float>(3, 0) +
+                    tunnelAxis.y() * matX.at<float>(4, 0) +
+                    tunnelAxis.z() * matX.at<float>(5, 0);
+
+                ROS_DEBUG_THROTTLE(1.0,
+                                   "Tunnel degeneracy projection: alpha=%.2f forward_strength=%.2f max_translation_strength=%.2f correction_x %.3f -> %.3f",
+                                   alpha, forwardStrength, maxTranslationStrength, correctionBefore, correctionAfter);
+            }
         }
 
         transformTobeMapped[0] += matX.at<float>(0, 0);

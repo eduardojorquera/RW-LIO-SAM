@@ -1,0 +1,35 @@
+<launch>
+
+    <arg name="play_bag" default="false"/>
+    <arg name="bag_file" default="/home/edu/husky_ws/prueba_estacion_total_10_feb_26/_0.bag /home/edu/husky_ws/prueba_estacion_total_10_feb_26/_1.bag"/>
+    <arg name="bag_rate" default="2.0"/>
+    <arg name="bag_start_paused" default="true"/>
+
+    <param if="$(arg play_bag)" name="/use_sim_time" value="true"/>
+
+    <node if="$(eval play_bag and bag_start_paused)"
+          pkg="rosbag"
+          type="play"
+          name="rosbag_play"
+          output="screen"
+          required="true"
+          args="--clock --pause -r $(arg bag_rate) $(arg bag_file)
+                  --topics /velodyne_points 
+                  /GX5/imu/data /GX5/imu/data_raw
+                  /husky_velocity_controller/odom
+                  /radar_2/radar_scan
+                  /radar_2/eth_viz_markers
+                  /camera/usb_cam/image_raw"
+                  >
+         <remap from="/velodyne_points" to="/velodyne_points_raw"/>
+      </node>
+
+    <node if="$(eval play_bag and not bag_start_paused)"
+          pkg="rosbag"
+          type="play"
+          name="rosbag_play"
+          output="screen"
+          required="true"
+          args="--clock -r $(arg bag_rate) $(arg bag_file)"/>
+
+</launch>
