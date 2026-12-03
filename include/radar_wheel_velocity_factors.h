@@ -164,4 +164,72 @@ public:
     }
 };
 
+class LongitudinalDisplacementFactor : public gtsam::NoiseModelFactor2<gtsam::Pose3, gtsam::Pose3>
+{
+public:
+    LongitudinalDisplacementFactor(
+        gtsam::Key previousPoseKey,
+        gtsam::Key currentPoseKey,
+        double measuredForwardDisplacement,
+        const gtsam::SharedNoiseModel& model)
+        : gtsam::NoiseModelFactor2<gtsam::Pose3, gtsam::Pose3>(
+              model, previousPoseKey, currentPoseKey),
+          measuredForwardDisplacement_(measuredForwardDisplacement)
+    {
+    }
+
+    gtsam::Vector evaluateError(
+        const gtsam::Pose3& previousPose,
+        const gtsam::Pose3& currentPose,
+        boost::optional<gtsam::Matrix&> H1 = boost::none,
+        boost::optional<gtsam::Matrix&> H2 = boost::none) const override
+    {
+        auto errorFunction = [this](
+                                 const gtsam::Pose3& p1,
+                                 const gtsam::Pose3& p2) {
+            const gtsam::Point3 localTranslation =
+                p1.rotation().unrotate(p2.translation() - p1.translation());
+            return (gtsam::Vector(1) <<
+                    localTranslation.x() - measuredForwardDisplacement_).finished();
+        };
+
+        const double eps = 1e-6;
+        if (H1)
+        {
+            H1->resize(1, 6);
+            for (int i = 0; i < 6; ++i)
+            {
+                gtsam::Vector6 delta = gtsam::Vector6::Zero();
+                delta(i) = eps;
+                const gtsam::Vector errPlus =
+                    errorFunction(previousPose.retract(delta), currentPose);
+                delta(i) = -eps;
+                const gtsam::Vector errMinus =
+                    errorFunction(previousPose.retract(delta), currentPose);
+                H1->col(i) = (errPlus - errMinus) / (2.0 * eps);
+            }
+        }
+        if (H2)
+        {
+            H2->resize(1, 6);
+            for (int i = 0; i < 6; ++i)
+            {
+                gtsam::Vector6 delta = gtsam::Vector6::Zero();
+                delta(i) = eps;
+                const gtsam::Vector errPlus =
+                    errorFunction(previousPose, currentPose.retract(delta));
+                delta(i) = -eps;
+                const gtsam::Vector errMinus =
+                    errorFunction(previousPose, currentPose.retract(delta));
+                H2->col(i) = (errPlus - errMinus) / (2.0 * eps);
+            }
+        }
+
+        return errorFunction(previousPose, currentPose);
+    }
+
+private:
+    double measuredForwardDisplacement_;
+};
+
 } // namespace lio_sam

@@ -18,6 +18,9 @@
 #include <gtsam/nonlinear/ISAM2.h>
 #include <gtsam_unstable/nonlinear/IncrementalFixedLagSmoother.h>
 
+#include <cctype>
+#include <initializer_list>
+
 using gtsam::symbol_shorthand::X; // Pose3 (x,y,z,r,p,y)
 using gtsam::symbol_shorthand::V; // Vel   (xdot,ydot,zdot)
 using gtsam::symbol_shorthand::B; // Bias  (ax,ay,az,gx,gy,gz)
@@ -194,6 +197,12 @@ public:
     gtsam::imuBias::ConstantBias prevBiasOdom;
 
     bool doneFirstOpt = false;
+    bool stationaryLatched = false;
+    bool velocityRecoveryActive = false;
+    bool useExternalForwardMotion = false;
+    bool haveLastExternalVelocity = false;
+    double lastExternalVelocity = 0.0;
+    double lastGraphCorrectionTime = -1.0;
     double lastImuT_imu = -1;
     double lastImuT_opt = -1;
 
@@ -214,6 +223,32 @@ public:
 
     IMUPreintegration()
     {
+        radarVelocityLoss = normalizeVelocityLoss(radarVelocityLoss, "huber", "radar");
+        wheelVelocityLoss = normalizeVelocityLoss(wheelVelocityLoss, "cauchy", "wheel");
+        forwardMotionSource = normalizeChoice(
+            forwardMotionSource, "imu", "forwardMotionSource", {"imu", "external"});
+        externalVelocityFallback = normalizeChoice(
+            externalVelocityFallback, "imu", "externalVelocityFallback", {"imu", "hold"});
+        useExternalForwardMotion = forwardMotionSource == "external";
+
+        validateAccelerometerNoise(imuAccNoiseX, "imuAccNoiseX");
+        validateAccelerometerNoise(imuAccNoiseY, "imuAccNoiseY");
+        validateAccelerometerNoise(imuAccNoiseZ, "imuAccNoiseZ");
+        if (externalVelocityTimeout <= 0.0 || !std::isfinite(externalVelocityTimeout))
+        {
+            ROS_WARN("Invalid externalVelocityTimeout=%.3f; using 0.15 s.",
+                     externalVelocityTimeout);
+            externalVelocityTimeout = 0.15;
+        }
+        if (externalDisplacementSigma <= 0.0 || !std::isfinite(externalDisplacementSigma))
+        {
+            ROS_WARN("Invalid externalDisplacementSigma=%.3f; using 0.05 m.",
+                     externalDisplacementSigma);
+            externalDisplacementSigma = 0.05;
+        }
+        if (useExternalForwardMotion && !useRadarFactor && !useWheelFactor)
+            ROS_WARN("forwardMotionSource is external, but neither radar nor wheel factors are enabled.");
+
         subImu      = nh.subscribe<sensor_msgs::Imu>  (imuTopic,                   2000, &IMUPreintegration::imuHandler,      this, ros::TransportHints().tcpNoDelay());
         subOdometry = nh.subscribe<nav_msgs::Odometry>("lio_sam/mapping/odometry_incremental", 5,    &IMUPreintegration::odometryHandler, this, ros::TransportHints().tcpNoDelay());
         if (useRadarFactor)
@@ -225,7 +260,10 @@ public:
         body_R_radar = gtsam::Rot3(radarExtrinsicRot);
 
         boost::shared_ptr<gtsam::PreintegrationParams> p = gtsam::PreintegrationParams::MakeSharedU(imuGravity);
-        p->accelerometerCovariance  = gtsam::Matrix33::Identity(3,3) * pow(imuAccNoise, 2); // acc white noise in continuous
+        p->accelerometerCovariance = gtsam::Matrix33::Zero();
+        p->accelerometerCovariance(0, 0) = pow(imuAccNoiseX, 2);
+        p->accelerometerCovariance(1, 1) = pow(imuAccNoiseY, 2);
+        p->accelerometerCovariance(2, 2) = pow(imuAccNoiseZ, 2);
         p->gyroscopeCovariance      = gtsam::Matrix33::Identity(3,3) * pow(imuGyrNoise, 2); // gyro white noise in continuous
         p->integrationCovariance    = gtsam::Matrix33::Identity(3,3) * pow(1e-4, 2); // error committed in integrating position from velocities
         gtsam::imuBias::ConstantBias prior_imu_bias((gtsam::Vector(6) << 0, 0, 0, 0, 0, 0).finished());; // assume zero initial bias
@@ -239,6 +277,66 @@ public:
         
         imuIntegratorImu_ = new gtsam::PreintegratedImuMeasurements(p, prior_imu_bias); // setting up the IMU integration for IMU message thread
         imuIntegratorOpt_ = new gtsam::PreintegratedImuMeasurements(p, prior_imu_bias); // setting up the IMU integration for optimization        
+    }
+
+    string normalizeVelocityLoss(
+        string loss,
+        const string& fallback,
+        const string& sensorName) const
+    {
+        std::transform(loss.begin(), loss.end(), loss.begin(),
+                       [](unsigned char c) { return std::tolower(c); });
+        if (loss == "gaussian" || loss == "huber" || loss == "cauchy")
+            return loss;
+
+        ROS_WARN("Unknown %s velocity loss '%s'; using '%s'.",
+                 sensorName.c_str(), loss.c_str(), fallback.c_str());
+        return fallback;
+    }
+
+    string normalizeChoice(
+        string value,
+        const string& fallback,
+        const string& parameterName,
+        const std::initializer_list<string>& choices) const
+    {
+        std::transform(value.begin(), value.end(), value.begin(),
+                       [](unsigned char c) { return std::tolower(c); });
+        for (const string& choice : choices)
+        {
+            if (value == choice)
+                return value;
+        }
+
+        ROS_WARN("Unknown %s '%s'; using '%s'.",
+                 parameterName.c_str(), value.c_str(), fallback.c_str());
+        return fallback;
+    }
+
+    void validateAccelerometerNoise(float& noise, const string& parameterName) const
+    {
+        if (std::isfinite(noise) && noise > 0.0f)
+            return;
+
+        ROS_WARN("Invalid %s=%.6g; using imuAccNoise=%.6g.",
+                 parameterName.c_str(), noise, imuAccNoise);
+        noise = imuAccNoise;
+    }
+
+    gtsam::SharedNoiseModel makeVelocityNoiseModel(
+        const gtsam::SharedNoiseModel& gaussianNoise,
+        const string& loss) const
+    {
+        if (loss == "gaussian")
+            return gaussianNoise;
+        if (loss == "huber")
+            return gtsam::noiseModel::Robust::Create(
+                gtsam::noiseModel::mEstimator::Huber::Create(1.345),
+                gaussianNoise);
+
+        return gtsam::noiseModel::Robust::Create(
+            gtsam::noiseModel::mEstimator::Cauchy::Create(2.3849),
+            gaussianNoise);
     }
 
     void resetOptimization()
@@ -260,6 +358,11 @@ public:
         lastImuT_imu = -1;
         doneFirstOpt = false;
         systemInitialized = false;
+        stationaryLatched = false;
+        velocityRecoveryActive = false;
+        haveLastExternalVelocity = false;
+        lastExternalVelocity = 0.0;
+        lastGraphCorrectionTime = -1.0;
     }
 
     double clampSigma(double sigma, double sigmaMin, double sigmaMax) const
@@ -276,6 +379,221 @@ public:
 
         sigma = clampSigma(std::sqrt(covariance), sigmaMin, sigmaMax);
         return std::isfinite(sigma) && sigma > 0.0;
+    }
+
+    bool selectExternalForwardVelocity(
+        double queryTime,
+        double& velocity,
+        double& sigma,
+        bool allowFallback = true)
+    {
+        bool radarValid = false;
+        bool wheelValid = false;
+        double radarVelocity = 0.0;
+        double wheelVelocity = 0.0;
+        double radarSigma = 0.0;
+        double wheelSigma = 0.0;
+        double bestRadarDiff = std::numeric_limits<double>::max();
+        double bestWheelDiff = std::numeric_limits<double>::max();
+
+        if (useRadarFactor)
+        {
+            for (const auto& message : radarQue)
+            {
+                const double diff = std::fabs(ROS_TIME(&message) - queryTime);
+                if (diff < bestRadarDiff)
+                {
+                    double candidateSigma = 0.0;
+                    if (validForwardVelocity(
+                            message.twist.twist.linear.x,
+                            message.twist.covariance[0],
+                            radarMaxVelocityAbs,
+                            candidateSigma,
+                            radarSigmaMin,
+                            radarSigmaMax))
+                    {
+                        bestRadarDiff = diff;
+                        radarVelocity = message.twist.twist.linear.x;
+                        radarSigma = candidateSigma;
+                    }
+                }
+            }
+            radarValid = bestRadarDiff <= externalVelocityTimeout;
+        }
+
+        if (useWheelFactor)
+        {
+            for (const auto& message : wheelOdomQue)
+            {
+                const double diff = std::fabs(ROS_TIME(&message) - queryTime);
+                if (diff < bestWheelDiff)
+                {
+                    double candidateSigma = 0.0;
+                    if (validForwardVelocity(
+                            message.twist.twist.linear.x,
+                            message.twist.covariance[0],
+                            wheelMaxVelocityAbs,
+                            candidateSigma,
+                            wheelSigmaMin,
+                            wheelSigmaMax))
+                    {
+                        bestWheelDiff = diff;
+                        wheelVelocity = message.twist.twist.linear.x;
+                        wheelSigma = candidateSigma;
+                    }
+                }
+            }
+            wheelValid = bestWheelDiff <= externalVelocityTimeout;
+        }
+
+        if (useStationaryVelocityConstraint &&
+            ((radarValid && std::fabs(radarVelocity) <= stationaryVelocityThreshold) ||
+             (wheelValid && std::fabs(wheelVelocity) <= stationaryVelocityThreshold)))
+        {
+            velocity = 0.0;
+            sigma = stationaryVelocitySigma;
+            haveLastExternalVelocity = true;
+            lastExternalVelocity = velocity;
+            return true;
+        }
+
+        double totalWeight = 0.0;
+        double weightedVelocity = 0.0;
+        if (radarValid)
+        {
+            const double weight = 1.0 / (radarSigma * radarSigma);
+            totalWeight += weight;
+            weightedVelocity += weight * radarVelocity;
+        }
+        if (wheelValid)
+        {
+            const double weight = 1.0 / (wheelSigma * wheelSigma);
+            totalWeight += weight;
+            weightedVelocity += weight * wheelVelocity;
+        }
+
+        if (totalWeight > 0.0)
+        {
+            velocity = weightedVelocity / totalWeight;
+            sigma = std::sqrt(1.0 / totalWeight);
+            haveLastExternalVelocity = true;
+            lastExternalVelocity = velocity;
+            return true;
+        }
+
+        if (allowFallback &&
+            externalVelocityFallback == "hold" &&
+            haveLastExternalVelocity)
+        {
+            velocity = lastExternalVelocity;
+            sigma = std::max(radarSigmaMax, wheelSigmaMax);
+            return true;
+        }
+
+        return false;
+    }
+
+    bool integrateExternalForwardDisplacement(
+        double startTime,
+        double endTime,
+        double& displacement)
+    {
+        displacement = 0.0;
+        if (endTime <= startTime)
+            return false;
+
+        vector<double> sampleTimes{startTime, endTime};
+        for (const auto& message : radarQue)
+        {
+            const double stamp = ROS_TIME(&message);
+            if (stamp > startTime && stamp < endTime)
+                sampleTimes.push_back(stamp);
+        }
+        for (const auto& message : wheelOdomQue)
+        {
+            const double stamp = ROS_TIME(&message);
+            if (stamp > startTime && stamp < endTime)
+                sampleTimes.push_back(stamp);
+        }
+        std::sort(sampleTimes.begin(), sampleTimes.end());
+        sampleTimes.erase(
+            std::unique(sampleTimes.begin(), sampleTimes.end()),
+            sampleTimes.end());
+
+        double previousVelocity = 0.0;
+        double unusedSigma = 0.0;
+        if (!selectExternalForwardVelocity(
+                sampleTimes.front(), previousVelocity, unusedSigma))
+            return false;
+
+        for (size_t i = 1; i < sampleTimes.size(); ++i)
+        {
+            double currentVelocity = 0.0;
+            if (!selectExternalForwardVelocity(
+                    sampleTimes[i], currentVelocity, unusedSigma))
+                return false;
+
+            const double dt = sampleTimes[i] - sampleTimes[i - 1];
+            displacement += 0.5 * (previousVelocity + currentVelocity) * dt;
+            previousVelocity = currentVelocity;
+        }
+
+        return std::isfinite(displacement);
+    }
+
+    bool applyExternalForwardMotion(
+        double currentTime,
+        gtsam::NavState& state)
+    {
+        if (!useExternalForwardMotion || lastGraphCorrectionTime < 0.0)
+            return false;
+
+        double externalVelocity = 0.0;
+        double externalSigma = 0.0;
+        double externalDisplacement = 0.0;
+        if (!selectExternalForwardVelocity(
+                currentTime, externalVelocity, externalSigma) ||
+            !integrateExternalForwardDisplacement(
+                lastGraphCorrectionTime,
+                currentTime,
+                externalDisplacement))
+        {
+            ROS_WARN_THROTTLE(
+                5.0,
+                "External forward motion unavailable; retaining IMU forward propagation.");
+            return false;
+        }
+
+        const gtsam::Matrix33 currentRotation = state.pose().rotation().matrix();
+        const gtsam::Vector3 currentForwardAxis = currentRotation.col(0);
+        const gtsam::Vector3 imuVelocity = state.v();
+        const gtsam::Vector3 hybridVelocity =
+            imuVelocity +
+            currentForwardAxis *
+                (externalVelocity - currentForwardAxis.dot(imuVelocity));
+
+        const gtsam::Vector3 anchorForwardAxis =
+            prevStateOdom.pose().rotation().matrix().col(0);
+        const gtsam::Point3 anchorPosition = prevStateOdom.position();
+        const gtsam::Point3 imuPosition = state.position();
+        const gtsam::Vector3 imuPositionDelta = imuPosition - anchorPosition;
+        const gtsam::Point3 hybridPosition =
+            imuPosition +
+            anchorForwardAxis *
+                (externalDisplacement -
+                 anchorForwardAxis.dot(imuPositionDelta));
+
+        state = gtsam::NavState(
+            gtsam::Pose3(state.pose().rotation(), hybridPosition),
+            hybridVelocity);
+
+        ROS_DEBUG_THROTTLE(
+            1.0,
+            "External forward propagation: v=%.3f sigma=%.3f ds=%.3f",
+            externalVelocity,
+            externalSigma,
+            externalDisplacement);
+        return true;
     }
 
     void pruneVelocityBuffers(double currentCorrectionTime)
@@ -337,28 +655,113 @@ public:
         return true;
     }
 
-    void addOptionalVelocityFactors(double currentCorrectionTime)
+    struct VelocityFactorDiagnostics
     {
+        bool radarAdded = false;
+        double radarVelocity = std::numeric_limits<double>::quiet_NaN();
+        double radarSigma = std::numeric_limits<double>::quiet_NaN();
+        bool wheelAdded = false;
+        double wheelVelocity = std::numeric_limits<double>::quiet_NaN();
+        double wheelSigma = std::numeric_limits<double>::quiet_NaN();
+        bool consensusGaussian = false;
+        bool recoveryGaussian = false;
+        bool stationaryPriorAdded = false;
+        bool externalDisplacementAdded = false;
+        double externalDisplacement = std::numeric_limits<double>::quiet_NaN();
+    };
+
+    VelocityFactorDiagnostics addOptionalVelocityFactors(double currentCorrectionTime)
+    {
+        VelocityFactorDiagnostics diagnostics;
         pruneVelocityBuffers(currentCorrectionTime);
+
+        geometry_msgs::TwistWithCovarianceStamped radarMsg;
+        nav_msgs::Odometry wheelMsg;
+        double radarSigma = 0.0;
+        double wheelSigma = 0.0;
+        const bool radarValid =
+            useRadarFactor &&
+            getClosestRadar(currentCorrectionTime, radarMsg) &&
+            validForwardVelocity(radarMsg.twist.twist.linear.x,
+                                 radarMsg.twist.covariance[0],
+                                 radarMaxVelocityAbs,
+                                 radarSigma,
+                                 radarSigmaMin,
+                                 radarSigmaMax);
+        const bool wheelValid =
+            useWheelFactor &&
+            getClosestWheelOdom(currentCorrectionTime, wheelMsg) &&
+            validForwardVelocity(wheelMsg.twist.twist.linear.x,
+                                 wheelMsg.twist.covariance[0],
+                                 wheelMaxVelocityAbs,
+                                 wheelSigma,
+                                 wheelSigmaMin,
+                                 wheelSigmaMax);
+
+        diagnostics.consensusGaussian =
+            useVelocityConsensus &&
+            radarValid &&
+            wheelValid &&
+            velocityAgreementThreshold >= 0.0 &&
+            std::fabs(radarMsg.twist.twist.linear.x - wheelMsg.twist.twist.linear.x) <=
+                velocityAgreementThreshold;
+
+        const bool radarStationary =
+            radarValid && std::fabs(radarMsg.twist.twist.linear.x) <= stationaryVelocityThreshold;
+        const bool wheelStationary =
+            wheelValid && std::fabs(wheelMsg.twist.twist.linear.x) <= stationaryVelocityThreshold;
+        const bool anyVelocityValid = radarValid || wheelValid;
+        const bool allValidVelocitiesAboveExit =
+            anyVelocityValid &&
+            (!radarValid ||
+             std::fabs(radarMsg.twist.twist.linear.x) >= stationaryExitVelocityThreshold) &&
+            (!wheelValid ||
+             std::fabs(wheelMsg.twist.twist.linear.x) >= stationaryExitVelocityThreshold);
+
+        if (useStationaryVelocityConstraint)
+        {
+            if (radarStationary || wheelStationary)
+            {
+                stationaryLatched = true;
+                velocityRecoveryActive = false;
+            }
+            else if (stationaryLatched && allValidVelocitiesAboveExit)
+            {
+                stationaryLatched = false;
+                velocityRecoveryActive = true;
+                ROS_INFO("Leaving stationary mode; enabling Gaussian velocity recovery.");
+            }
+        }
+        else
+        {
+            stationaryLatched = false;
+            velocityRecoveryActive = false;
+        }
+
+        diagnostics.recoveryGaussian = velocityRecoveryActive;
+        const bool useGaussianVelocityFactors =
+            useExternalForwardMotion ||
+            diagnostics.consensusGaussian ||
+            diagnostics.recoveryGaussian;
 
         if (useRadarFactor)
         {
-            geometry_msgs::TwistWithCovarianceStamped radarMsg;
-            double sigma = 0.0;
-            if (getClosestRadar(currentCorrectionTime, radarMsg) &&
-                validForwardVelocity(radarMsg.twist.twist.linear.x,
-                                     radarMsg.twist.covariance[0],
-                                     radarMaxVelocityAbs,
-                                     sigma,
-                                     radarSigmaMin,
-                                     radarSigmaMax))
+            if (radarValid)
             {
-                auto baseNoise = gtsam::noiseModel::Isotropic::Sigma(1, sigma);
-                auto robustNoise = gtsam::noiseModel::Robust::Create(
-                    gtsam::noiseModel::mEstimator::Huber::Create(1.345), baseNoise);
+                auto baseNoise = gtsam::noiseModel::Isotropic::Sigma(1, radarSigma);
+                gtsam::SharedNoiseModel factorNoise = baseNoise;
+                if (!useGaussianVelocityFactors)
+                    factorNoise = makeVelocityNoiseModel(baseNoise, radarVelocityLoss);
                 graphFactors.add(boost::make_shared<lio_sam::RadarVelocityFactor>(
-                    X(key), V(key), radarMsg.twist.twist.linear.x, body_R_radar, robustNoise));
-                ROS_DEBUG_THROTTLE(5.0, "Added radar velocity factor: v=%.3f sigma=%.3f", radarMsg.twist.twist.linear.x, sigma);
+                    X(key), V(key), radarMsg.twist.twist.linear.x, body_R_radar, factorNoise));
+                diagnostics.radarAdded = true;
+                diagnostics.radarVelocity = radarMsg.twist.twist.linear.x;
+                diagnostics.radarSigma = radarSigma;
+                ROS_DEBUG_THROTTLE(5.0, "Added radar velocity factor: v=%.3f sigma=%.3f mode=%s",
+                                   radarMsg.twist.twist.linear.x, radarSigma,
+                                   diagnostics.recoveryGaussian ? "gaussian-recovery" :
+                                   diagnostics.consensusGaussian ? "gaussian-consensus" :
+                                   radarVelocityLoss.c_str());
             }
             else
             {
@@ -368,22 +771,22 @@ public:
 
         if (useWheelFactor)
         {
-            nav_msgs::Odometry wheelMsg;
-            double sigma = 0.0;
-            if (getClosestWheelOdom(currentCorrectionTime, wheelMsg) &&
-                validForwardVelocity(wheelMsg.twist.twist.linear.x,
-                                     wheelMsg.twist.covariance[0],
-                                     wheelMaxVelocityAbs,
-                                     sigma,
-                                     wheelSigmaMin,
-                                     wheelSigmaMax))
+            if (wheelValid)
             {
-                auto baseNoise = gtsam::noiseModel::Isotropic::Sigma(1, sigma);
-                auto robustNoise = gtsam::noiseModel::Robust::Create(
-                    gtsam::noiseModel::mEstimator::Cauchy::Create(2.3849), baseNoise);
+                auto baseNoise = gtsam::noiseModel::Isotropic::Sigma(1, wheelSigma);
+                gtsam::SharedNoiseModel factorNoise = baseNoise;
+                if (!useGaussianVelocityFactors)
+                    factorNoise = makeVelocityNoiseModel(baseNoise, wheelVelocityLoss);
                 graphFactors.add(boost::make_shared<lio_sam::WheelVelocityFactor>(
-                    X(key), V(key), wheelMsg.twist.twist.linear.x, robustNoise));
-                ROS_DEBUG_THROTTLE(5.0, "Added wheel velocity factor: v=%.3f sigma=%.3f", wheelMsg.twist.twist.linear.x, sigma);
+                    X(key), V(key), wheelMsg.twist.twist.linear.x, factorNoise));
+                diagnostics.wheelAdded = true;
+                diagnostics.wheelVelocity = wheelMsg.twist.twist.linear.x;
+                diagnostics.wheelSigma = wheelSigma;
+                ROS_DEBUG_THROTTLE(5.0, "Added wheel velocity factor: v=%.3f sigma=%.3f mode=%s",
+                                   wheelMsg.twist.twist.linear.x, wheelSigma,
+                                   diagnostics.recoveryGaussian ? "gaussian-recovery" :
+                                   diagnostics.consensusGaussian ? "gaussian-consensus" :
+                                   wheelVelocityLoss.c_str());
             }
             else
             {
@@ -397,6 +800,27 @@ public:
             graphFactors.add(boost::make_shared<lio_sam::NonholonomicVelocityFactor>(X(key), V(key), noise));
             ROS_DEBUG_THROTTLE(5.0, "Added nonholonomic velocity factor: sigma=%.3f", nonholonomicSigma);
         }
+
+        if (useStationaryVelocityConstraint &&
+            stationaryVelocityThreshold >= 0.0 &&
+            stationaryExitVelocityThreshold > stationaryVelocityThreshold &&
+            stationaryVelocitySigma > 0.0 &&
+            std::isfinite(stationaryVelocitySigma) &&
+            stationaryLatched &&
+            anyVelocityValid)
+        {
+            auto stationaryNoise = gtsam::noiseModel::Isotropic::Sigma(3, stationaryVelocitySigma);
+            graphFactors.add(gtsam::PriorFactor<gtsam::Vector3>(
+                V(key), gtsam::Vector3::Zero(), stationaryNoise));
+            diagnostics.stationaryPriorAdded = true;
+            ROS_DEBUG_THROTTLE(1.0,
+                               "Added zero-velocity prior: radar_stationary=%s wheel_stationary=%s sigma=%.3f",
+                               radarStationary ? "true" : "false",
+                               wheelStationary ? "true" : "false",
+                               stationaryVelocitySigma);
+        }
+
+        return diagnostics;
     }
 
     void odometryHandler(const nav_msgs::Odometry::ConstPtr& odomMsg)
@@ -462,6 +886,7 @@ public:
             imuIntegratorOpt_->resetIntegrationAndSetBias(prevBias_);
             
             key = 1;
+            lastGraphCorrectionTime = currentCorrectionTime;
             systemInitialized = true;
             return;
         }
@@ -528,9 +953,50 @@ public:
         gtsam::Pose3 curPose = lidarPose.compose(lidar2Imu);
         gtsam::PriorFactor<gtsam::Pose3> pose_factor(X(key), curPose, degenerate ? correctionNoise2 : correctionNoise);
         graphFactors.add(pose_factor);
-        addOptionalVelocityFactors(currentCorrectionTime);
+        VelocityFactorDiagnostics velocityDiagnostics =
+            addOptionalVelocityFactors(currentCorrectionTime);
+        if (useExternalForwardMotion && lastGraphCorrectionTime >= 0.0)
+        {
+            double externalDisplacement = 0.0;
+            if (integrateExternalForwardDisplacement(
+                    lastGraphCorrectionTime,
+                    currentCorrectionTime,
+                    externalDisplacement))
+            {
+                auto displacementNoise =
+                    gtsam::noiseModel::Isotropic::Sigma(
+                        1, externalDisplacementSigma);
+                graphFactors.add(
+                    boost::make_shared<lio_sam::LongitudinalDisplacementFactor>(
+                        X(key - 1),
+                        X(key),
+                        externalDisplacement,
+                        displacementNoise));
+                velocityDiagnostics.externalDisplacementAdded = true;
+                velocityDiagnostics.externalDisplacement = externalDisplacement;
+                ROS_DEBUG_THROTTLE(
+                    1.0,
+                    "Added external longitudinal displacement factor: ds=%.3f sigma=%.3f",
+                    externalDisplacement,
+                    externalDisplacementSigma);
+            }
+            else
+            {
+                ROS_WARN_THROTTLE(
+                    5.0,
+                    "External longitudinal displacement unavailable; using IMU fallback for this interval.");
+            }
+        }
         // insert predicted values
+        const double previousForwardVelocity =
+            prevPose_.rotation().unrotate(prevVel_).x();
         gtsam::NavState propState_ = imuIntegratorOpt_->predict(prevState_, prevBias_);
+        const double predictedForwardVelocity =
+            propState_.pose().rotation().unrotate(propState_.v()).x();
+        const double predictedForwardDelta =
+            predictedForwardVelocity - previousForwardVelocity;
+        const double preintegratedDeltaVelocityX = preint_imu.deltaVij().x();
+        const double preintegrationDeltaTime = preint_imu.deltaTij();
         graphValues.insert(X(key), propState_.pose());
         graphValues.insert(V(key), propState_.v());
         graphValues.insert(B(key), prevBias_);
@@ -545,6 +1011,33 @@ public:
         prevVel_   = result.at<gtsam::Vector3>(V(key));
         prevState_ = gtsam::NavState(prevPose_, prevVel_);
         prevBias_  = result.at<gtsam::imuBias::ConstantBias>(B(key));
+        const double optimizedForwardVelocity =
+            prevPose_.rotation().unrotate(prevVel_).x();
+        ROS_INFO_THROTTLE(
+            1.0,
+            "Velocity optimization: predicted_body_x=%.3f optimized_body_x=%.3f "
+            "predicted_delta_body_x=%.3f imu_delta_v_x=%.3f imu_dt=%.3f bias_accel_x=%.5f "
+            "consensus_gaussian=%s recovery_gaussian=%s stationary_prior=%s "
+            "external_displacement_added=%s external_ds=%.3f "
+            "radar_added=%s radar_v=%.3f radar_sigma=%.3f "
+            "wheel_added=%s wheel_v=%.3f wheel_sigma=%.3f",
+            predictedForwardVelocity,
+            optimizedForwardVelocity,
+            predictedForwardDelta,
+            preintegratedDeltaVelocityX,
+            preintegrationDeltaTime,
+            prevBias_.accelerometer().x(),
+            velocityDiagnostics.consensusGaussian ? "true" : "false",
+            velocityDiagnostics.recoveryGaussian ? "true" : "false",
+            velocityDiagnostics.stationaryPriorAdded ? "true" : "false",
+            velocityDiagnostics.externalDisplacementAdded ? "true" : "false",
+            velocityDiagnostics.externalDisplacement,
+            velocityDiagnostics.radarAdded ? "true" : "false",
+            velocityDiagnostics.radarVelocity,
+            velocityDiagnostics.radarSigma,
+            velocityDiagnostics.wheelAdded ? "true" : "false",
+            velocityDiagnostics.wheelVelocity,
+            velocityDiagnostics.wheelSigma);
         // Reset the optimization preintegration object.
         imuIntegratorOpt_->resetIntegrationAndSetBias(prevBias_);
         // check optimization
@@ -553,6 +1046,7 @@ public:
             resetParams();
             return;
         }
+        lastGraphCorrectionTime = currentCorrectionTime;
 
 
         // 2. after optiization, re-propagate imu odometry preintegration
@@ -629,6 +1123,7 @@ public:
 
         // predict odometry
         gtsam::NavState currentState = imuIntegratorImu_->predict(prevStateOdom, prevBiasOdom);
+        applyExternalForwardMotion(imuTime, currentState);
 
         // publish odometry
         nav_msgs::Odometry odometry;

@@ -103,6 +103,9 @@ public:
 
     // IMU
     float imuAccNoise;
+    float imuAccNoiseX;
+    float imuAccNoiseY;
+    float imuAccNoiseZ;
     float imuGyrNoise;
     float imuAccBiasN;
     float imuGyrBiasN;
@@ -129,6 +132,18 @@ public:
     double nonholonomicSigma;
     double radarMaxVelocityAbs;
     double wheelMaxVelocityAbs;
+    string radarVelocityLoss;
+    string wheelVelocityLoss;
+    string forwardMotionSource;
+    double externalVelocityTimeout;
+    string externalVelocityFallback;
+    double externalDisplacementSigma;
+    bool useVelocityConsensus;
+    double velocityAgreementThreshold;
+    bool useStationaryVelocityConstraint;
+    double stationaryVelocityThreshold;
+    double stationaryExitVelocityThreshold;
+    double stationaryVelocitySigma;
     vector<double> radarExtrinsicRotV;
     Eigen::Matrix3d radarExtrinsicRot;
 
@@ -228,6 +243,9 @@ public:
         nh.param<float>("lio_sam/lidarMaxRange", lidarMaxRange, 1000.0);
 
         nh.param<float>("lio_sam/imuAccNoise", imuAccNoise, 0.01);
+        nh.param<float>("lio_sam/imuAccNoiseX", imuAccNoiseX, imuAccNoise);
+        nh.param<float>("lio_sam/imuAccNoiseY", imuAccNoiseY, imuAccNoise);
+        nh.param<float>("lio_sam/imuAccNoiseZ", imuAccNoiseZ, imuAccNoise);
         nh.param<float>("lio_sam/imuGyrNoise", imuGyrNoise, 0.001);
         nh.param<float>("lio_sam/imuAccBiasN", imuAccBiasN, 0.0002);
         nh.param<float>("lio_sam/imuGyrBiasN", imuGyrBiasN, 0.00003);
@@ -253,6 +271,18 @@ public:
         nh.param<double>("lio_sam/nonholonomicSigma", nonholonomicSigma, 0.2);
         nh.param<double>("lio_sam/radarMaxVelocityAbs", radarMaxVelocityAbs, 80.0);
         nh.param<double>("lio_sam/wheelMaxVelocityAbs", wheelMaxVelocityAbs, 80.0);
+        nh.param<string>("lio_sam/radarVelocityLoss", radarVelocityLoss, "huber");
+        nh.param<string>("lio_sam/wheelVelocityLoss", wheelVelocityLoss, "cauchy");
+        nh.param<string>("lio_sam/forwardMotionSource", forwardMotionSource, "imu");
+        nh.param<double>("lio_sam/externalVelocityTimeout", externalVelocityTimeout, 0.15);
+        nh.param<string>("lio_sam/externalVelocityFallback", externalVelocityFallback, "imu");
+        nh.param<double>("lio_sam/externalDisplacementSigma", externalDisplacementSigma, 0.05);
+        nh.param<bool>("lio_sam/useVelocityConsensus", useVelocityConsensus, false);
+        nh.param<double>("lio_sam/velocityAgreementThreshold", velocityAgreementThreshold, 0.08);
+        nh.param<bool>("lio_sam/useStationaryVelocityConstraint", useStationaryVelocityConstraint, false);
+        nh.param<double>("lio_sam/stationaryVelocityThreshold", stationaryVelocityThreshold, 0.03);
+        nh.param<double>("lio_sam/stationaryExitVelocityThreshold", stationaryExitVelocityThreshold, 0.08);
+        nh.param<double>("lio_sam/stationaryVelocitySigma", stationaryVelocitySigma, 0.02);
         nh.param<vector<double>>("lio_sam/radarExtrinsicRot", radarExtrinsicRotV,
                                  vector<double>{1, 0, 0, 0, 1, 0, 0, 0, 1});
         radarExtrinsicRot = Eigen::Map<const Eigen::Matrix<double, -1, -1, Eigen::RowMajor>>(radarExtrinsicRotV.data(), 3, 3);
