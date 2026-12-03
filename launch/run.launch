@@ -6,11 +6,15 @@
     <!-- <arg name="bag_file" default="/home/edu/husky_ws/prueba_estacion_total_10_feb_26/_0.bag /home/edu/husky_ws/prueba_estacion_total_10_feb_26/_1.bag"/> -->
     
     <!-- PORTILLO: -->
+    <!-- EXP 7 -->
     <arg name="bag_file" default="/home/edu/husky_ws/bags_terreno_exp_1_al_4/merged_bags/EXP_7_joined.bag"/>
+    <arg name="bag_end" default="625.0"/>
+    
+    <!-- EXP 8 -->
     <!-- <arg name="bag_file" default="/home/edu/husky_ws/bags_terreno_exp_1_al_4/merged_bags/EXP_8_joined.bag"/> -->
     <!-- <arg name="bag_file" default="/home/edu/husky_ws/bags_terreno_exp_1_al_4/merged_bags/EXP_9_2_joined.bag"/> -->
 
-    <arg name="bag_rate" default="1.5"/>
+    <arg name="bag_rate" default="2.0"/>
     <arg name="bag_start_paused" default="true"/>
     <arg name="record_odometry" default="false"/>
     <arg name="odometry_output_directory" default="$(env HOME)/.ros/lio_sam_odometry"/>
@@ -25,6 +29,7 @@
         <arg name="bag_file" value="$(arg bag_file)"/>
         <arg name="bag_rate" value="$(arg bag_rate)"/>
         <arg name="bag_start_paused" value="$(arg bag_start_paused)"/>
+        <arg name="bag_end" value="$(arg bag_end)"/>
     </include>
 
     <!--  Radar ego motion -->

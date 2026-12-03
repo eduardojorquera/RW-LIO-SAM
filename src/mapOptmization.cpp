@@ -1323,6 +1323,18 @@ public:
                                    "Tunnel degeneracy projection: alpha=%.2f forward_strength=%.2f max_translation_strength=%.2f correction_x %.3f -> %.3f",
                                    alpha, forwardStrength, maxTranslationStrength, correctionBefore, correctionAfter);
             }
+            
+            else {
+
+            float correctionBefore =
+                    tunnelAxis.x() * matX.at<float>(3, 0) +
+                    tunnelAxis.y() * matX.at<float>(4, 0) +
+                    tunnelAxis.z() * matX.at<float>(5, 0);
+
+            ROS_DEBUG_THROTTLE(1.0,
+                                "Tunnel degeneracy failed: forward_strength=%.2f max_translation_strength=%.2f correction_x %.3f -> %.3f",
+                                forwardStrength, maxTranslationStrength, correctionBefore, correctionBefore);
+            }
         }
 
         transformTobeMapped[0] += matX.at<float>(0, 0);

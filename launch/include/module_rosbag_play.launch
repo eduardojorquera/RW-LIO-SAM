@@ -4,6 +4,11 @@
     <arg name="bag_file" default="/home/edu/husky_ws/prueba_estacion_total_10_feb_26/_0.bag /home/edu/husky_ws/prueba_estacion_total_10_feb_26/_1.bag"/>
     <arg name="bag_rate" default="2.0"/>
     <arg name="bag_start_paused" default="true"/>
+    <!-- Stop after this many seconds of bag time. 0.0 plays to the end. -->
+    <arg name="bag_end" default="0.0"/>
+
+    <arg name="bag_end_option"
+         value="$(eval '--duration ' + str(arg('bag_end')) if float(arg('bag_end')) > 0.0 else '')"/>
 
     <param if="$(arg play_bag)" name="/use_sim_time" value="true"/>
 
@@ -13,7 +18,8 @@
           name="rosbag_play"
           output="screen"
           required="true"
-          args="--clock --pause -r $(arg bag_rate) $(arg bag_file)
+          args="--clock --pause -r $(arg bag_rate) $(arg bag_end_option) $(arg bag_file)
+                  --start 0
                   --topics /velodyne_points 
                   /GX5/imu/data /GX5/imu/data_raw
                   /husky_velocity_controller/odom
@@ -30,6 +36,6 @@
           name="rosbag_play"
           output="screen"
           required="true"
-          args="--clock -r $(arg bag_rate) $(arg bag_file)"/>
+          args="--clock -r $(arg bag_rate) $(arg bag_end_option) $(arg bag_file)"/>
 
 </launch>
